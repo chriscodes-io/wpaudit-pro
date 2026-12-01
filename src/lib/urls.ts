@@ -1,5 +1,9 @@
+import type { LookupAddress } from 'node:dns';
 import dns from 'node:dns/promises';
+import http from 'node:http';
+import https from 'node:https';
 import net from 'node:net';
+import type { LookupFunction } from 'node:net';
 
 const MAX_REDIRECTS = 5;
 const FETCH_TIMEOUT_MS = 15_000;
@@ -67,6 +71,54 @@ function isPrivateIp(ip: string): boolean {
   return false;
 }
 
+async function lookupPublicAddresses(hostname: string): Promise<LookupAddress[]> {
+  const normalized = stripIpBrackets(hostname.trim().toLowerCase());
+
+  if (BLOCKED_HOSTNAMES.has(normalized) || normalized.endsWith('.localhost') || normalized.endsWith('.local')) {
+    throw new Error('URL host is not allowed');
+  }
+
+  const literalFamily = net.isIP(normalized);
+  if (literalFamily) {
+    if (isPrivateIp(normalized)) throw new Error('Private IP addresses are not allowed');
+    return [{ address: normalized, family: literalFamily }];
+  }
+
+  let result: LookupAddress[];
+  try {
+    result = await dns.lookup(normalized, { all: true, verbatim: true });
+  } catch {
+    throw new Error('Could not resolve hostname');
+  }
+
+  const addresses = result.map((r) => r.address);
+  if (!addresses.length || addresses.some(isPrivateIp)) {
+    throw new Error('URL resolves to a private or blocked address');
+  }
+
+  return result;
+}
+
+async function lookupPublicAddress(hostname: string): Promise<LookupAddress> {
+  const addresses = await lookupPublicAddresses(hostname);
+  return addresses[0];
+}
+
+const lookupForRequest: LookupFunction = (hostname, _options, callback) => {
+  lookupPublicAddresses(hostname)
+    .then((addresses) => {
+      if (_options.all) {
+        callback(null, addresses);
+        return;
+      }
+      const { address, family } = addresses[0];
+      callback(null, address, family);
+    })
+    .catch((err) =>
+      callback(err instanceof Error ? err : new Error('Could not resolve hostname'), '', 0)
+    );
+};
+
 export function normalizeUrl(input: string): string {
   let url = input.trim();
   if (!url) throw new Error('URL is required');
@@ -84,30 +136,106 @@ export function normalizeUrl(input: string): string {
 export async function assertPublicUrl(rawUrl: string): Promise<URL> {
   const href = normalizeUrl(rawUrl);
   const parsed = new URL(href);
-  const hostname = stripIpBrackets(parsed.hostname.toLowerCase());
-
-  if (BLOCKED_HOSTNAMES.has(hostname) || hostname.endsWith('.localhost') || hostname.endsWith('.local')) {
-    throw new Error('URL host is not allowed');
-  }
-
-  if (net.isIP(hostname)) {
-    if (isPrivateIp(hostname)) throw new Error('Private IP addresses are not allowed');
-    return parsed;
-  }
-
-  let addresses: string[] = [];
-  try {
-    const result = await dns.lookup(hostname, { all: true, verbatim: true });
-    addresses = result.map((r) => r.address);
-  } catch {
-    throw new Error('Could not resolve hostname');
-  }
-
-  if (!addresses.length || addresses.some(isPrivateIp)) {
-    throw new Error('URL resolves to a private or blocked address');
-  }
-
+  await lookupPublicAddress(parsed.hostname);
   return parsed;
+}
+
+function headersFromNode(headers: http.IncomingHttpHeaders): Headers {
+  const out = new Headers();
+  for (const [key, value] of Object.entries(headers)) {
+    if (Array.isArray(value)) {
+      for (const item of value) out.append(key, item);
+    } else if (value !== undefined) {
+      out.set(key, String(value));
+    }
+  }
+  return out;
+}
+
+function requestText(
+  current: string,
+  options: { method?: string; maxBytes: number; timeoutMs: number }
+): Promise<{ html: string; finalUrl: string; headers: Headers; status: number; location?: string | null }> {
+  const parsed = new URL(current);
+  const client = parsed.protocol === 'https:' ? https : http;
+
+  return new Promise((resolve, reject) => {
+    let settled = false;
+    const fail = (err: Error) => {
+      if (settled) return;
+      settled = true;
+      reject(err);
+    };
+
+    const req = client.request(
+      parsed,
+      {
+        method: options.method || 'GET',
+        agent: false,
+        lookup: lookupForRequest,
+        headers: {
+          'User-Agent': 'WPAuditPro/1.0 (+https://wpaudit.pro)',
+          Accept: 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
+        },
+      },
+      (res) => {
+        const status = res.statusCode ?? 0;
+        const headers = headersFromNode(res.headers);
+
+        if ([301, 302, 303, 307, 308].includes(status)) {
+          res.resume();
+          if (settled) return;
+          settled = true;
+          resolve({
+            html: '',
+            finalUrl: current,
+            headers,
+            status,
+            location: res.headers.location ?? null,
+          });
+          return;
+        }
+
+        if (status < 200 || status >= 300) {
+          res.resume();
+          fail(new Error(`HTTP ${status} fetching ${current}`));
+          return;
+        }
+
+        const chunks: Buffer[] = [];
+        let byteLength = 0;
+
+        res.on('data', (chunk: Buffer) => {
+          byteLength += chunk.byteLength;
+          if (byteLength > options.maxBytes) {
+            res.destroy();
+            fail(new Error('Response body too large'));
+            return;
+          }
+          chunks.push(chunk);
+        });
+
+        res.on('end', () => {
+          if (settled) return;
+          settled = true;
+          resolve({
+            html: Buffer.concat(chunks).toString('utf8'),
+            finalUrl: current,
+            headers,
+            status,
+          });
+        });
+
+        res.on('error', fail);
+      }
+    );
+
+    req.setTimeout(options.timeoutMs, () => {
+      req.destroy(new Error('Request timed out'));
+    });
+    req.on('error', fail);
+    req.end();
+  });
 }
 
 export async function safeFetch(
@@ -121,45 +249,24 @@ export async function safeFetch(
 
   while (redirects <= MAX_REDIRECTS) {
     await assertPublicUrl(current);
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), timeoutMs);
-    try {
-      const res = await fetch(current, {
-        method: options.method || 'GET',
-        redirect: 'manual',
-        signal: controller.signal,
-        headers: {
-          'User-Agent': 'WPAuditPro/1.0 (+https://wpaudit.pro)',
-          Accept: 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
-        },
-      });
+    const res = await requestText(current, {
+      method: options.method,
+      maxBytes,
+      timeoutMs,
+    });
 
-      if ([301, 302, 303, 307, 308].includes(res.status)) {
-        const location = res.headers.get('location');
-        if (!location) throw new Error('Redirect without Location header');
-        current = new URL(location, current).href;
-        redirects += 1;
-        continue;
-      }
-
-      if (!res.ok) {
-        throw new Error(`HTTP ${res.status} fetching ${current}`);
-      }
-
-      const buf = Buffer.from(await res.arrayBuffer());
-      if (buf.byteLength > maxBytes) {
-        throw new Error('Response body too large');
-      }
-
-      return {
-        html: buf.toString('utf8'),
-        finalUrl: res.url || current,
-        headers: res.headers,
-        status: res.status,
-      };
-    } finally {
-      clearTimeout(timer);
+    if ([301, 302, 303, 307, 308].includes(res.status)) {
+      if (!res.location) throw new Error('Redirect without Location header');
+      current = new URL(res.location, current).href;
+      redirects += 1;
+      continue;
     }
+    return {
+      html: res.html,
+      finalUrl: res.finalUrl,
+      headers: res.headers,
+      status: res.status,
+    };
   }
 
   throw new Error('Too many redirects');
